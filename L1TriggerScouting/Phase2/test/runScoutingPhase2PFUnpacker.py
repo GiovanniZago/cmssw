@@ -31,6 +31,7 @@ process.options.numberOfConcurrentLuminosityBlocks = cms.untracked.uint32(1)
 process.maxEvents = cms.untracked.PSet(input=cms.untracked.int32(options.maxEvents))
 
 # setup DAQ director and DAQ source
+# Select RAW groups with fileIndices or discoverFileIndices, and buffer sizes with largeFiles.
 from L1TriggerScouting.Phase2.L1TScPhase2RunScouting_cff import setupPhase2Scouting
 setupPhase2Scouting(process, options)
 
@@ -71,7 +72,7 @@ process.unpacker = cms.EDProducer("l1sc::L1TScPhase2PuppiRawToDigi@alpaka",
     ),
     src = cms.InputTag("rawDataCollector"),
     streams = cms.vuint32(
-        *list(range(options.buNumStreams[0]))
+        *list(range(sum(options.buNumStreams)))
         if options.pfBarrelStreamIDs == [] else options.pfBarrelStreamIDs + options.pfEndcapStreamIDs
     ),
     splitFactor = cms.uint32(options.pfBarrelSplitFactor + options.pfEndcapSplitFactor)

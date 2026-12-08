@@ -19,6 +19,24 @@ options.register ('daqSourceMode',
                   VarParsing.VarParsing.varType.string,          # string, int, or float
                   "DAQ source data mode")
 
+options.register ('fileIndices',
+                  [],
+                  VarParsing.VarParsing.multiplicity.list,
+                  VarParsing.VarParsing.varType.int,
+                  "Comma-separated RAW file indices for runNumber and lumiNumber. Defaults to index 1 unless discovery is enabled.")
+
+options.register ('discoverFileIndices',
+                  False,
+                  VarParsing.VarParsing.multiplicity.singleton,
+                  VarParsing.VarParsing.varType.bool,
+                  "Discover all matching RAW indices from the first BU. Requires broker=none and omitted fileIndices.")
+
+options.register ('largeFiles',
+                  False,
+                  VarParsing.VarParsing.multiplicity.singleton,
+                  VarParsing.VarParsing.varType.bool,
+                  "Use DAQSource buffers that can fit up to 128 GiB of RAW streams per index.")
+
 options.register ('broker',
                   'none', # default value
                   VarParsing.VarParsing.multiplicity.singleton,
