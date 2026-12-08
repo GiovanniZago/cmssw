@@ -34,4 +34,7 @@ zz_images
 # benchmarks
 *logs*
 *throughput*
+/read_latency_*/
+/scouting_read_latency_*/
+/benchmark_*/
 patatrack-scripts
