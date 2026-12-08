@@ -193,7 +193,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc::kernels {
   };
 
   void prefix_scan_u32(Queue& queue, uint32_t* input, uint32_t* output, uint32_t size) {
-    cms::alpakatools::iterativePrefixScan<Acc1D>(input, output, size, queue);
+    cms::alpakatools::iterativePrefixScan<Acc1D>(queue, input, output, size);
   }
 
   void fill_lookups(Queue& queue,
