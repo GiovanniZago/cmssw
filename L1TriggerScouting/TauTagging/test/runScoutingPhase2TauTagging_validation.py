@@ -82,7 +82,8 @@ process.softTaus = cms.EDProducer("l1sc::SoftTauIdML@alpaka",
     srcClusters = cms.InputTag("L1TScPhase2CLUEJetsProducer", "clusters"),
     model = cms.FileInPath(options.model), 
     substep = cms.string(options.pipelineStep), 
-    batchSize = cms.uint32(options.batchSize)
+    batchSize = cms.uint32(options.batchSize),
+    useFP16 = cms.bool(options.usePyTorchFP16)
 )
 
 if step_mapper[options.pipelineStep] >= step_mapper["clustering"]:

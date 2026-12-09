@@ -53,16 +53,17 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
           clusters_token_(consumes(params.getParameter<edm::InputTag>("srcClusters"))),
           cluster_cands_map_sorted_token_(produces("clusterCandsMapSorted")),
           model_(params.getParameter<edm::FileInPath>("model").fullPath()),
-          substep_(parseSubstep(params.getParameter<std::string>("substep"))
-          ),
-          batch_size_(params.getParameter<uint32_t>("batchSize")) {
-            if (substep_ >= Substep::Reshaping) {
-              soft_tau_input_token_ = produces("softTauInputs");
-            }
-            if (substep_ >= Substep::Tagging) {
-              soft_tau_output_token_ = produces("softTauOutputs");
-            }
-          }
+          substep_(parseSubstep(params.getParameter<std::string>("substep"))),
+          batch_size_(params.getParameter<uint32_t>("batchSize")),
+          inference_dtype_(params.getParameter<bool>("useFP16") ? ::torch::kHalf : ::torch::kFloat32) {
+      model_.to(inference_dtype_);
+      if (substep_ >= Substep::Reshaping) {
+        soft_tau_input_token_ = produces("softTauInputs");
+      }
+      if (substep_ >= Substep::Tagging) {
+        soft_tau_output_token_ = produces("softTauOutputs");
+      }
+    }
 
     static void fillDescriptions(edm::ConfigurationDescriptions &descriptions) {
       edm::ParameterSetDescription desc;
@@ -73,6 +74,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
       desc.add<edm::FileInPath>("model");
       desc.add<std::string>("substep", "tagging");
       desc.add<uint32_t>("batchSize", 32u);
+      desc.add<bool>("useFP16", false);
       descriptions.addWithDefaultLabel(desc);
     }
 
@@ -98,8 +100,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
         outputs_d.add<SoftTauOutputTensorSoA>("charge", output_records.charge());
 
         // inference on dummy data
-        // model_.forward(queue, inputs_d, outputs_d, ::torch::kHalf);
-        model_.forward(queue, inputs_d, outputs_d);
+        model_.forward(queue, inputs_d, outputs_d, inference_dtype_);
       }
     }
 
@@ -145,8 +146,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
           outputs.addBatched<SoftTauOutputTensorSoA>("charge", batch_size_, output_records.charge());
 
           // do inference
-          // model_.forward(event.queue(), inputs, outputs, ::torch::kHalf);
-          model_.forward(event.queue(), inputs, outputs);
+          model_.forward(event.queue(), inputs, outputs, inference_dtype_);
           
           // emplace output
           event.emplace(soft_tau_output_token_, std::move(output_tensor));
@@ -181,6 +181,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
     Substep substep_;
     // scouting switch
     const uint32_t batch_size_;
+    const ::torch::Dtype inference_dtype_;
     // warmup iterations
     const int warmupIterations_ = 10;
   };

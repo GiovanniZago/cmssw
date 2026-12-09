@@ -23,6 +23,13 @@ options.register ("model",
     "PyTorch model to be used."
 )
 
+options.register ("usePyTorchFP16",
+    False,
+    VarParsing.VarParsing.multiplicity.singleton,
+    VarParsing.VarParsing.varType.bool,
+    "Use FP16 for PyTorch inference (default FP32)."
+)
+
 options.register ("batchSize", 
     2048, 
     VarParsing.VarParsing.multiplicity.singleton, 
