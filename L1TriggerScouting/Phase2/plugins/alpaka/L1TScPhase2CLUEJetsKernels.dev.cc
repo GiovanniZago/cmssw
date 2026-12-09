@@ -1,3 +1,6 @@
+#include <array>
+#include <numbers>
+
 #include "L1TriggerScouting/Phase2/plugins/alpaka/L1TScPhase2CLUEJetsKernels.h"
 
 #include "PerfTools/Perfetto/interface/CMSSWPerfettoTrace.h"
@@ -27,16 +30,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc::kernels {
     auto points_device =
         clue::PointsDevice<kDims, float, Device>(queue, n_points, eta_coord_ptr, phi_coord_ptr, weights_ptr, clusters_ptr);
     auto clue_algo = clue::Clusterer<kDims>(queue, dc_, rhoc_, dm_);
-    if (wrap_coords_) { // at a first glance, cannot see any difference in setting wrapped coords or not
-      std::array<int, kDims> wc{0, 1};
-      clue_algo.setWrappedCoordinates(wc);
-    }
-    
-    // call the batched clustering function
-    {
+    if (wrap_coords_) {
+      CMS_PERFETTO_SCOPE("Run Batched CLUEstering (WC)");
+      clue_algo.setWrappedCoordinates(std::array<int, kDims>{0, 1});
+      const clue::PeriodicEuclideanMetric<kDims, float> metric{0.f, 2.f * std::numbers::pi_v<float>};
+      clue_algo.make_clusters(queue, points_device, bx_sizes.const_view().offset().offset(), metric);
+    } else {
       CMS_PERFETTO_SCOPE("Run Batched CLUEstering");
       clue_algo.make_clusters(queue, points_device, bx_sizes.const_view().offset().offset());
-      alpaka::wait(queue); // wait before copying
     }
 
     // get clusters -> candidates (clue) association map and copy the buffer to a portable collection
