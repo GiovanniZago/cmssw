@@ -31,7 +31,28 @@ Examples covering all the features can be found in [PhysicsTools/ONNXRuntimeAlpa
 |---------|-----------|-------|
 | `serial_sync` | ONNX Runtime CPU execution provider | single-threaded, in the calling thread |
 | `cuda_async` | ONNX Runtime CUDA execution provider | fully asynchronous, in the CUDA stream of the alpaka queue |
+| `cuda_async` with `Backend::tensorRT` | ONNX Runtime TensorRT plugin execution provider | uses the same alpaka CUDA stream and can fall back to CUDA at session initialization |
 | `rocm_async` | ONNX Runtime MIGraphX execution provider | asynchronous, in the HIP stream of the alpaka queue; requires the `user_compute_stream` option of the MIGraphX execution provider, added to the CMSSW build of ONNX Runtime |
+
+## TensorRT and CUDA fallback
+
+Request TensorRT explicitly when constructing the stream module's session.
+
+```cpp
+ort::AlpakaSession session_{params.getParameter<edm::FileInPath>("model").fullPath(), cms::Ort::Backend::tensorRT};
+```
+
+Configure `ONNXService` and the NVIDIA accelerator as for CUDA inference. `ONNXService` attempts to load
+`libonnxruntime_ep_tensorrt.so` when CUDA is enabled. Set the service's optional untracked `tensorRTPluginPath`
+string to the plugin's absolute path when it is installed separately. The plugin and its runtime libraries
+must be available to the job for TensorRT acceleration.
+
+For automatic CUDA fallback, use a self-contained ONNX artifact with the TensorRT engine in an `EPContext`
+node and the original ONNX graph in the `cmssw.tensorrt_fallback.*` metadata (`onnx-base64-v1`). If TensorRT
+is unavailable or session initialization fails, `bind()` loads the embedded original graph with the CUDA
+execution provider on the same queue. The successful fallback is logged and `usedCudaFallback()` reports it
+after binding. The retry happens during session initialization, before event processing starts in a
+`FixedQueueEDProducer`.
 
 ## Streams and queues
 

@@ -1,3 +1,7 @@
+#include <charconv>
+#include <cstdint>
+#include <iterator>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -24,6 +28,8 @@ namespace cms::Ort {
 
     constexpr const char* kCudaExecutionProvider = "CUDAExecutionProvider";
     constexpr const char* kMIGraphXExecutionProvider = "MIGraphXExecutionProvider";
+    constexpr const char* kTensorRTExecutionProvider = "TRTPluginEP";
+    constexpr const char* kTensorRTPluginLibrary = "libonnxruntime_ep_tensorrt.so";
 
     // Register an execution provider library with the ONNX Runtime environment, and return the devices it exposes;
     // the list is empty if there are no suitable devices. A relative library name is looked up in the same directory
@@ -83,6 +89,7 @@ namespace cms::Ort {
     // Apply the framework settings to the given session options and, for a GPU backend, append the execution provider
     // for the given device, running in the given compute stream, or in its own if the stream is null.
     void configure(::Ort::SessionOptions& options, Backend backend, int device, void* compute_stream) const;
+    const char* unavailableReason(Backend backend) const;
 
     // The devices exposed by an execution provider, and the number of devices usable by the job.
     struct Provider {
@@ -109,6 +116,9 @@ namespace cms::Ort {
     ::Ort::Env& env_;
     Provider cuda_;
     Provider rocm_;
+    // The TensorRT plugin can expose a subset of the CUDA devices available to the job.
+    std::map<int, ::Ort::ConstEpDevice> tensorrt_devices_;
+    std::string tensorrt_unavailable_reason_ = "no NVIDIA GPU is enabled for this job";
     // Allow the CUDA execution provider to use TF32 for the FP32 matrix multiplications and convolutions.
     bool allow_tf32_;
   };
@@ -135,6 +145,27 @@ namespace cms::Ort {
       cuda_.number_of_devices = cuda->numberOfDevices();
       cuda_.devices =
           registerExecutionProvider(env_, kCudaExecutionProvider, ORT_TSTR("libonnxruntime_providers_cuda.so"));
+
+      const auto library = config.getUntrackedParameter<std::string>("tensorRTPluginPath", kTensorRTPluginLibrary);
+      try {
+        for (const auto& ep_device : registerExecutionProvider(env_, kTensorRTExecutionProvider, library.c_str())) {
+          if (const char* value = ep_device.EpMetadata().GetValue("cuda_device_id")) {
+            const std::string_view id(value);
+            int device = -1;
+            const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), device);
+            if (error == std::errc{} and end == id.data() + id.size() and device >= 0 and
+                device < cuda_.number_of_devices) {
+              tensorrt_devices_.try_emplace(device, ep_device);
+            }
+          }
+        }
+        if (tensorrt_devices_.empty()) {
+          tensorrt_unavailable_reason_ = "the TensorRT plugin exposes no CUDA devices usable by this job";
+        }
+      } catch (::Ort::Exception const& error) {
+        tensorrt_devices_.clear();
+        tensorrt_unavailable_reason_ = "loading TensorRT plugin '" + library + "' failed: " + error.what();
+      }
     }
 
     if (amd and rocm_enabled) {
@@ -151,6 +182,11 @@ namespace cms::Ort {
     if (rocm_.available()) {
       message << ", ROCm backend available on " << rocm_.number_of_devices << " device(s)";
     }
+    if (not tensorrt_devices_.empty()) {
+      message << ", TensorRT backend available on " << tensorrt_devices_.size() << " device(s)";
+    } else if (nvidia and cuda_enabled) {
+      message << ", TensorRT backend unavailable: " << tensorrt_unavailable_reason_;
+    }
   }
 
   void ONNXService::fillDescriptions(edm::ConfigurationDescriptions& descriptions) {
@@ -162,6 +198,8 @@ namespace cms::Ort {
             "faster on GPUs with tensor cores, but changes the results by O(1e-3) with respect to FP32 and to the "
             "CPU.");
     desc.addUntracked<bool>("verbose", false)->setComment("Log the ONNX Runtime messages at the verbose level.");
+    desc.addUntracked<std::string>("tensorRTPluginPath", kTensorRTPluginLibrary)
+        ->setComment("Library name or absolute path of the optional TensorRT plugin execution provider.");
     descriptions.add("ONNXService", desc);
   }
 
@@ -173,6 +211,8 @@ namespace cms::Ort {
         return cuda_.available();
       case Backend::rocm:
         return rocm_.available();
+      case Backend::tensorRT:
+        return not tensorrt_devices_.empty();
     }
     return false;
   }
@@ -185,18 +225,28 @@ namespace cms::Ort {
         return cuda_.available() ? cuda_.number_of_devices : 0;
       case Backend::rocm:
         return rocm_.available() ? rocm_.number_of_devices : 0;
+      case Backend::tensorRT:
+        return static_cast<int>(tensorrt_devices_.size());
     }
     return 0;
+  }
+
+  const char* ONNXService::unavailableReason(Backend backend) const {
+    return backend == Backend::tensorRT ? tensorrt_unavailable_reason_.c_str() : "it is not available in this job";
   }
 
   int ONNXService::chooseDevice(Backend backend, edm::StreamID id) const {
     const int devices = numberOfDevices(backend);
     if (devices < 1) {
-      throwUnavailableAccelerator(backend, "it is not available in this job");
+      throwUnavailableAccelerator(backend, unavailableReason(backend));
     }
     // Distribute the framework streams over the devices, like the alpaka modules do. This is suboptimal if the
     // number of streams is not a multiple of the number of devices, and does no load balancing.
-    return id % devices;
+    const auto index = id % devices;
+    if (backend == Backend::tensorRT) {
+      return std::next(tensorrt_devices_.begin(), index)->first;
+    }
+    return index;
   }
 
   ::Ort::ConstEpDevice ONNXService::selectCudaDevice(int device) const {
@@ -246,14 +296,14 @@ namespace cms::Ort {
       return;
     }
     if (not isAvailable(backend)) {
-      throwUnavailableAccelerator(backend, "it is not available in this job");
+      throwUnavailableAccelerator(backend, unavailableReason(backend));
     }
 
     // The GPU execution providers are built as plugin libraries, see
     // https://onnxruntime.ai/docs/execution-providers/plugin-ep-libraries/ : they are registered with the ONNX
     // Runtime environment by the constructor of this service, and the device used by the session is chosen among the
     // devices they expose.
-    // Both execution providers support running in a stream provided by the user, with the same options. Note that
+    // The GPU execution providers support running in a stream provided by the user, with the same options. Note that
     // the options are validated by the execution providers, and the MIGraphX one terminates the process if it finds
     // an option it does not know, so the other options are set separately for each backend.
     std::unordered_map<std::string, std::string> provider_options;
@@ -275,6 +325,14 @@ namespace cms::Ort {
         provider_options["arena.extend_strategy"] = "1";
       }
       options.AppendExecutionProvider_V2(env_, {selectCudaDevice(device)}, provider_options);
+    } else if (backend == Backend::tensorRT) {
+      const auto found = tensorrt_devices_.find(device);
+      if (found == tensorrt_devices_.end()) {
+        const auto reason = "the TensorRT plugin does not expose CUDA device " + std::to_string(device);
+        throwUnavailableAccelerator(backend, reason.c_str());
+      }
+      provider_options["device_id"] = std::to_string(device);
+      options.AppendExecutionProvider_V2(env_, {found->second}, provider_options);
     } else if (backend == Backend::rocm) {
       // The MIGraphX execution provider ignores the device added to the session options, and calls hipSetDevice()
       // with the device given by the "device_id" option, which can be any device of the HIP runtime. It validates

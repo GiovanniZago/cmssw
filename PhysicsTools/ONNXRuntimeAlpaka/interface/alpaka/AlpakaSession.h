@@ -2,7 +2,9 @@
 #define PhysicsTools_ONNXRuntimeAlpaka_interface_alpaka_AlpakaSession_h
 
 #include <cstddef>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -12,10 +14,12 @@
 #include <onnxruntime/onnxruntime_cxx_api.h>
 #include <onnxruntime/onnxruntime_run_options_config_keys.h>
 
+#include "FWCore/MessageLogger/interface/MessageLogger.h"
 #include "FWCore/ServiceRegistry/interface/Service.h"
 #include "HeterogeneousCore/AlpakaInterface/interface/config.h"
 #include "HeterogeneousCore/AlpakaInterface/interface/memory.h"
 #include "PhysicsTools/ONNXRuntime/interface/ONNXInterface.h"
+#include "PhysicsTools/ONNXRuntimeAlpaka/interface/EmbeddedFallbackModel.h"
 #include "PhysicsTools/ONNXRuntimeAlpaka/interface/Exception.h"
 #include "PhysicsTools/ONNXRuntimeAlpaka/interface/GetMemoryInfo.h"
 #include "PhysicsTools/ONNXRuntimeAlpaka/interface/SessionOptions.h"
@@ -36,7 +40,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
   // stream module.
   class AlpakaSession {
   public:
-    explicit AlpakaSession(std::string model_path) : model_path_(std::move(model_path)) {}
+    explicit AlpakaSession(std::string model_path, std::optional<cms::Ort::Backend> backend = std::nullopt)
+        : model_path_(std::move(model_path)), backend_(backend) {}
 
     AlpakaSession(AlpakaSession const&) = delete;
     AlpakaSession& operator=(AlpakaSession const&) = delete;
@@ -47,11 +52,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
       if (session_) {
         throwException("LogicError", "The ONNX Runtime session for " + model_path_ + " is already bound.");
       }
+      if (backend_ == cms::Ort::Backend::tensorRT and
+          cms::Ort::alpakatools::detail::queueBackend<Queue>() != cms::Ort::Backend::cuda) {
+        throwException("UnavailableAccelerator", "TensorRT inference requires an alpaka CUDA queue.");
+      }
 
       try {
-        auto options = cms::Ort::alpakatools::sessionOptions(queue);
-        session_ = std::make_unique<::Ort::Session>(
-            edm::Service<cms::Ort::ONNXInterface>()->environment(), model_path_.c_str(), options);
+        session_ = createSession(queue);
 
         ::Ort::AllocatorWithDefaultOptions allocator;
         for (size_t i = 0; i < session_->GetInputCount(); ++i) {
@@ -64,6 +71,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
         }
       } catch (::Ort::Exception const& e) {
         session_.reset();
+        fallback_model_data_.reset();
         input_names_.clear();
         input_types_.clear();
         output_names_.clear();
@@ -87,6 +95,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
     }
 
     bool bound() const { return static_cast<bool>(session_); }
+    bool usedCudaFallback() const { return bound() and fallback_model_data_.has_value(); }
 
     // Forward pass (inference) of the model with SoA metadata input/output.
     // The tensors are matched to the model inputs and outputs by name if all their names are the names used in the
@@ -168,6 +177,48 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
     std::vector<std::string> const& outputNames() const { return output_names_; }
 
   private:
+    std::unique_ptr<::Ort::Session> createSession(Queue const& queue) {
+      using cms::Ort::Backend;
+      using cms::Ort::alpakatools::sessionOptions;
+      using cms::Ort::alpakatools::detail::throwException;
+      auto& environment = edm::Service<cms::Ort::ONNXInterface>()->environment();
+      if (backend_ != Backend::tensorRT) {
+        return std::make_unique<::Ort::Session>(environment, model_path_.c_str(), sessionOptions(queue, backend_));
+      }
+
+      std::string tensorRT_error;
+      try {
+        auto options = sessionOptions(queue, Backend::tensorRT);
+        // Serialize TensorRT engine initialization across framework streams.
+        static std::mutex mutex;
+        std::lock_guard lock(mutex);
+        auto session = std::make_unique<::Ort::Session>(environment, model_path_.c_str(), options);
+        edm::LogInfo("ONNXRuntimeAlpaka") << "Using TensorRT EP for " << model_path_;
+        return session;
+      } catch (std::exception const& error) {
+        tensorRT_error = error.what();
+      }
+
+      try {
+        fallback_model_data_ = cms::Ort::alpakatools::readEmbeddedFallbackModel(model_path_);
+        if (not fallback_model_data_) {
+          throwException("UnavailableAccelerator", "The model has no embedded original ONNX graph for CUDA fallback.");
+        }
+        auto session = std::make_unique<::Ort::Session>(environment,
+                                                        fallback_model_data_->data(),
+                                                        fallback_model_data_->size(),
+                                                        sessionOptions(queue, Backend::cuda));
+        edm::LogWarning("ONNXRuntimeAlpaka") << "TensorRT initialization failed for " << model_path_ << ": "
+                                             << tensorRT_error << "; using the original graph with CUDA EP.";
+        return session;
+      } catch (std::exception const& error) {
+        fallback_model_data_.reset();
+        throwException("UnavailableAccelerator",
+                       "TensorRT initialization failed: " + tensorRT_error + "; CUDA fallback failed: " + error.what(),
+                       "Creating the ONNX Runtime session for the model " + model_path_);
+      }
+    }
+
     // temporary buffer used to present a tensor to ONNX Runtime
     struct Staging {
       std::optional<cms::alpakatools::device_buffer<Device, std::byte[]>> device;  // packed tensor
@@ -295,10 +346,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
     }
 
     std::string model_path_;
+    std::optional<cms::Ort::Backend> backend_;
     std::optional<Queue> queue_;
     std::optional<alpaka::Event<Queue>> ready_;
     std::optional<alpaka::Event<Queue>> done_;
     ::Ort::MemoryInfo memory_info_{nullptr};
+    // Keep the embedded model buffer alive until the session that uses it is destroyed.
+    std::optional<std::string> fallback_model_data_;
     std::unique_ptr<::Ort::Session> session_;
     ::Ort::RunOptions run_options_;
 

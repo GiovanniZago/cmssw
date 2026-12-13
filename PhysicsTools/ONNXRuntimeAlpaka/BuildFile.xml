@@ -2,6 +2,7 @@
 <use name="eigen"/>
 <use name="onnxruntime"/>
 <use name="DataFormats/SoATemplate"/>
+<use name="FWCore/MessageLogger"/>
 <use name="FWCore/ServiceRegistry"/>
 <use name="FWCore/Utilities"/>
 <use name="HeterogeneousCore/AlpakaInterface"/>
