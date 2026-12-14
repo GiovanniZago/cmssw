@@ -36,23 +36,40 @@ Examples covering all the features can be found in [PhysicsTools/ONNXRuntimeAlpa
 
 ## TensorRT and CUDA fallback
 
-Request TensorRT explicitly when constructing the stream module's session.
+Use one `AlpakaSession` per stream. Omitting the provider (or passing `std::nullopt`) selects CPU on
+`serial_sync` and CUDA on `cuda_async`. Request TensorRT explicitly on a CUDA queue:
 
 ```cpp
 ort::AlpakaSession session_{params.getParameter<edm::FileInPath>("model").fullPath(), cms::Ort::Backend::tensorRT};
 ```
+
+The TensorRT path requires a precompiled model whose graph consists entirely of `com.microsoft::EPContext`
+nodes. Plain and partially compiled graphs are rejected before the plugin can attempt to build an engine.
+For a benchmark that must run on TensorRT, pass `false` as the third constructor argument
+(`allowCudaFallback`). This propagates initialization errors even when the bundle allows CUDA.
 
 Configure `ONNXService` and the NVIDIA accelerator as for CUDA inference. `ONNXService` attempts to load
 `libonnxruntime_ep_tensorrt.so` when CUDA is enabled. Set the service's optional untracked `tensorRTPluginPath`
 string to the plugin's absolute path when it is installed separately. The plugin and its runtime libraries
 must be available to the job for TensorRT acceleration.
 
-For automatic CUDA fallback, use a self-contained ONNX artifact with the TensorRT engine in an `EPContext`
-node and the original ONNX graph in the `cmssw.tensorrt_fallback.*` metadata (`onnx-base64-v1`). If TensorRT
-is unavailable or session initialization fails, `bind()` loads the embedded original graph with the CUDA
-execution provider on the same queue. The successful fallback is logged and `usedCudaFallback()` reports it
-after binding. The retry happens during session initialization, before event processing starts in a
-`FixedQueueEDProducer`.
+For a `p2scout-model-exporter-v0` bundle, TensorRT opens the existing `EPContext` directly. If initialization
+fails, `bind()` retries with CUDA on the same queue when the manifest allows it. Only this retry sets
+`usedCudaFallback()`. CPU and CUDA requests (including the default selected by the queue) open the embedded
+ONNX graph directly. Both GPU providers disable automatic CPU fallback. The session is reused across events
+and mini-batches within each stream.
+
+The bundle stores three entries under the `cmssw.tensorrt_fallback.` prefix in ONNX model metadata:
+
+- `format` is `p2scout-model-exporter-v0`.
+- `manifest` is JSON with a `precision` label, boolean `backends.cpu` and `backends.cuda` permissions, and a
+  `fallback` descriptor containing the decoded byte count (`bytes`) and lowercase SHA-256 digest (`sha256`).
+- `onnx_base64` encodes one complete ONNX model. For TensorRT-only bundles both flags are false,
+  `fallback` is null and this entry is absent.
+
+The reader verifies the embedded model before opening it. The graph determines computation precision.
+For `int8` and `fp8` CUDA sessions, the reader disables the `WeightBiasQuantization` optimizer.
+CPU and CUDA load plain ONNX models from their file path. Legacy `onnx-base64-v1` bundles retain CUDA fallback support.
 
 ## Streams and queues
 

@@ -1,6 +1,8 @@
 <use name="alpaka"/>
 <use name="eigen"/>
+<use name="json"/>
 <use name="onnxruntime"/>
+<use name="openssl"/>
 <use name="DataFormats/SoATemplate"/>
 <use name="FWCore/MessageLogger"/>
 <use name="FWCore/ServiceRegistry"/>

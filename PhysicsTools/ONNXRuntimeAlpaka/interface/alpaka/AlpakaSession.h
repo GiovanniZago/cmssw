@@ -6,13 +6,16 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <alpaka/alpaka.hpp>
 
 #include <onnxruntime/onnxruntime_cxx_api.h>
 #include <onnxruntime/onnxruntime_run_options_config_keys.h>
+#include <onnxruntime/onnxruntime_session_options_config_keys.h>
 
 #include "FWCore/MessageLogger/interface/MessageLogger.h"
 #include "FWCore/ServiceRegistry/interface/Service.h"
@@ -40,8 +43,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
   // stream module.
   class AlpakaSession {
   public:
-    explicit AlpakaSession(std::string model_path, std::optional<cms::Ort::Backend> backend = std::nullopt)
-        : model_path_(std::move(model_path)), backend_(backend) {}
+    // By default the queue selects the provider. TensorRT is an opt-in on a CUDA queue.
+    explicit AlpakaSession(std::string model_path,
+                           std::optional<cms::Ort::Backend> backend = std::nullopt,
+                           bool allowCudaFallback = true)
+        : model_path_(std::move(model_path)), backend_(backend), allow_cuda_fallback_(allowCudaFallback) {}
 
     AlpakaSession(AlpakaSession const&) = delete;
     AlpakaSession& operator=(AlpakaSession const&) = delete;
@@ -95,7 +101,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
     }
 
     bool bound() const { return static_cast<bool>(session_); }
-    bool usedCudaFallback() const { return bound() and fallback_model_data_.has_value(); }
+    bool usedCudaFallback() const {
+      return bound() and backend_ == cms::Ort::Backend::tensorRT and fallback_model_data_.has_value();
+    }
 
     // Forward pass (inference) of the model with SoA metadata input/output.
     // The tensors are matched to the model inputs and outputs by name if all their names are the names used in the
@@ -177,18 +185,55 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
     std::vector<std::string> const& outputNames() const { return output_names_; }
 
   private:
+    // Explicit CPU/CUDA requests and a retry after TensorRT failure share the same bundle policy.
+    std::unique_ptr<::Ort::Session> createGraphSession(Queue const& queue, cms::Ort::Backend backend) {
+      using cms::Ort::Backend;
+      auto model = cms::Ort::alpakatools::readEmbeddedFallbackModel(model_path_, backend);
+      if (not model and backend_ == Backend::tensorRT)
+        throw std::runtime_error("The model has no embedded ONNX graph for CUDA fallback.");
+
+      auto& environment = edm::Service<cms::Ort::ONNXInterface>()->environment();
+      auto options = cms::Ort::alpakatools::sessionOptions(queue, backend);
+      if (backend == Backend::cuda)
+        options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+
+      if (not model)
+        return std::make_unique<::Ort::Session>(environment, model_path_.c_str(), options);
+
+      // Preserve the exporter's quantized graph. Tensor types come from the graph itself.
+      if (backend == Backend::cuda and (model->precision == "int8" or model->precision == "fp8"))
+        options.AddConfigEntry(kOrtSessionOptionsDisableSpecifiedOptimizers, "WeightBiasQuantization");
+      fallback_model_data_ = std::move(model->data);
+      return std::make_unique<::Ort::Session>(
+          environment, fallback_model_data_->data(), fallback_model_data_->size(), options);
+    }
+
     std::unique_ptr<::Ort::Session> createSession(Queue const& queue) {
       using cms::Ort::Backend;
       using cms::Ort::alpakatools::sessionOptions;
       using cms::Ort::alpakatools::detail::throwException;
+      const auto backend = backend_.value_or(cms::Ort::alpakatools::detail::queueBackend<Queue>());
+      if (backend == Backend::cpu or backend == Backend::cuda)
+        return createGraphSession(queue, backend);
+
       auto& environment = edm::Service<cms::Ort::ONNXInterface>()->environment();
-      if (backend_ != Backend::tensorRT) {
-        return std::make_unique<::Ort::Session>(environment, model_path_.c_str(), sessionOptions(queue, backend_));
+      if (backend != Backend::tensorRT) {
+        return std::make_unique<::Ort::Session>(environment, model_path_.c_str(), sessionOptions(queue, backend));
       }
+
+      // GetCapability can invoke the TensorRT builder before ORT enforces its compilation
+      // policy. Reject plain and partially compiled graphs before calling the plugin.
+      if (not cms::Ort::alpakatools::isEPContextModel(model_path_))
+        throwException(
+            "Configuration",
+            "TensorRT requires a precompiled EPContext model. Use the CUDA backend for plain ONNX: " + model_path_);
 
       std::string tensorRT_error;
       try {
         auto options = sessionOptions(queue, Backend::tensorRT);
+        options.AddConfigEntry(kOrtSessionOptionEpContextEnable, "0");
+        options.AddConfigEntry(kOrtSessionOptionsDisableModelCompile, "1");
+        options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
         // Serialize TensorRT engine initialization across framework streams.
         static std::mutex mutex;
         std::lock_guard lock(mutex);
@@ -196,18 +241,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
         edm::LogInfo("ONNXRuntimeAlpaka") << "Using TensorRT EP for " << model_path_;
         return session;
       } catch (std::exception const& error) {
+        if (not allow_cuda_fallback_)
+          throw;
         tensorRT_error = error.what();
       }
 
       try {
-        fallback_model_data_ = cms::Ort::alpakatools::readEmbeddedFallbackModel(model_path_);
-        if (not fallback_model_data_) {
-          throwException("UnavailableAccelerator", "The model has no embedded original ONNX graph for CUDA fallback.");
-        }
-        auto session = std::make_unique<::Ort::Session>(environment,
-                                                        fallback_model_data_->data(),
-                                                        fallback_model_data_->size(),
-                                                        sessionOptions(queue, Backend::cuda));
+        auto session = createGraphSession(queue, Backend::cuda);
         edm::LogWarning("ONNXRuntimeAlpaka") << "TensorRT initialization failed for " << model_path_ << ": "
                                              << tensorRT_error << "; using the original graph with CUDA EP.";
         return session;
@@ -347,6 +387,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::ort {
 
     std::string model_path_;
     std::optional<cms::Ort::Backend> backend_;
+    bool allow_cuda_fallback_;
     std::optional<Queue> queue_;
     std::optional<alpaka::Event<Queue>> ready_;
     std::optional<alpaka::Event<Queue>> done_;
