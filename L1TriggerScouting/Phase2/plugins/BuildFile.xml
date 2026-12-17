@@ -13,6 +13,8 @@
 </library>
 
 <library file="alpaka/*.cc" name="L1ScoutingPhase2Portable">
+  <!-- Temporarily disable TrackerMuon until its Alpaka build errors are fixed. -->
+  <flags SKIP_FILES="alpaka/L1TScPhase2TrackerMuonRawToDigi.cc alpaka/L1TScPhase2TrackerMuonRawToDigiKernels.dev.cc"/>
   <use name="alpaka"/>
   <use name="DataFormats/L1ScoutingSoA"/>
   <use name="FWCore/Utilities"/>
