@@ -35,30 +35,6 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc::kernels {
                       PuppiDeviceCollection& puppi_padded, 
                       PuppiDeviceCollection& puppi, 
                       unsigned int nele);
-
-  // ---------------- V2 additions (see L1TScPhase2PuppiRawToDigiV2.cc) ---------------------
-  // RawSlice and prefix_scan_u32 are shared with the TkEm unpacker (declared in
-  // L1TScPhase2TkEmRawToDigiKernels.h, same namespace and plugin library).
-
-  // Fill both bx lookup tables: bx columns, the per-BX sizes column, and offset[0] = 0.
-  // The offsets themselves (cells 1..nbx) are written beforehand by prefix_scan_u32.
-  void fill_lookups_puppi(Queue& queue,
-                          const uint32_t* bx_arr,
-                          const uint32_t* cnt_arr,
-                          uint32_t nbx,
-                          BxLookupDevice& bx_lookup,
-                          BxLookupDevice& bx_sizes);
-
-  // Decode all puppi payload slices in a single kernel launch, reading directly the packed
-  // 64-bit payload words (one object per word). One thread per slice; object positions come
-  // from the (already computed) device bx lookup offset column.
-  void decode_candidates_v2(Queue& queue,
-                            const data_t* words,
-                            const RawSlice* slices,
-                            uint32_t nslices,
-                            PuppiDeviceCollection& puppi,
-                            const BxLookupDevice& bx_lookup);
-
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc::kernels
 
 #endif  // L1TriggerScouting_Phase2_plugins_alpaka_L1TScPhase2PuppiRawToDigiKernels_h
