@@ -1,8 +1,8 @@
 #include "DataFormats/L1ScoutingRawData/interface/SDSRawDataCollection.h"
-#include "DataFormats/L1ScoutingSoA/interface/CounterHost.h"
-#include "DataFormats/L1ScoutingSoA/interface/BxLookupHost.h"
+#include "DataFormats/L1ScoutingSoA/interface/alpaka/BxLookupDevice.h"
 #include "DataFormats/L1ScoutingSoA/interface/alpaka/TkEleDeviceCollection.h"
 #include "DataFormats/L1ScoutingSoA/interface/alpaka/TkEmDeviceCollection.h"
+#include "DataFormats/L1ScoutingSoA/interface/CounterHost.h"
 #include "FWCore/ParameterSet/interface/ConfigurationDescriptions.h"
 #include "FWCore/ParameterSet/interface/ParameterSet.h"
 #include "FWCore/ParameterSet/interface/ParameterSetDescription.h"
@@ -19,9 +19,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
 
   struct TkEmBxData {
     bx_t bx;
-    count_t bx_size; // size in terms of number of objects
+    const data_t *header_ptr;
     const data_t *data_ptr;
-    size_t data_size; // size in terms of data_t words
+    int32_t data_size; // size in terms of data_t words
 
     // comparison operator for priority queue
     bool operator>(const TkEmBxData &other) const { return bx > other.bx; }
@@ -36,8 +36,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
     L1TScPhase2TkEmRawToDigi(const edm::ParameterSet &params)
         : EDProducer<>(params),
           raw_data_token_{consumes(params.getParameter<edm::InputTag>("src"))},
-          tkem_collection_token_{produces("tkem")},
-          tkele_collection_token_{produces("tkele")},
+          tkem_token_{produces("tkem")},
+          tkele_token_{produces("tkele")},
           tkem_bx_lookup_token_{produces("tkEmBxLookup")},
           tkele_bx_lookup_token_{produces("tkEleBxLookup")},
           nbx_token_{produces("nbx")},
@@ -50,35 +50,34 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
 
       // normalize header & payload
       auto ngoodbx = normalize(raw_data);
-      assert(tkem_bx_vec_.size() == tkele_bx_vec_.size() && "[L1TScPhase2TkEmRawToDigi] TkEm and TkEle bx numbers differ.\n");
-      const auto nbx = static_cast<int32_t>(tkem_bx_vec_.size());
+      const auto nbx = static_cast<int32_t>(h_data_.size());
 
-      // create bx lookup host (associaton maps are created on the host)
-      auto bx_lookup_tkem = BxLookupHost(event.queue(), nbx, nbx + 1);
-      auto bx_lookup_tkele = BxLookupHost(event.queue(), nbx, nbx + 1);
-
-      // copy bx indexes to the host collection bx column
-      memcpy(bx_lookup_tkem.view().bx().bx().data(), tkem_bx_vec_.data(), sizeof(tkem_bx_vec_.size() * sizeof(bx_t)));
-      memcpy(bx_lookup_tkele.view().bx().bx().data(), tkele_bx_vec_.data(), sizeof(tkele_bx_vec_.size() * sizeof(bx_t)));
-
-      // calculate offsets using inclusive scan and put them into the host collection offset column
-      std::inclusive_scan(tkem_count_vec_.begin(), tkem_count_vec_.end(), bx_lookup_tkem.view().offset().offset().data() + 1);
-      std::inclusive_scan(tkele_count_vec_.begin(), tkele_count_vec_.end(), bx_lookup_tkele.view().offset().offset().data() + 1);
-
-      // create TkEm/TkEle device collections (TkEm/TkEle collections are created on the device)
-      auto tkem = TkEmDeviceCollection(event.queue(), tkem_payload_vec_.size());
-      auto tkele = TkEleDeviceCollection(event.queue(), tkele_payload_vec_.size());
+      // create bx lookup on the device
+      auto bx_lookup_tkem = BxLookupDevice(event.queue(), nbx, nbx + 1);
+      auto bx_lookup_tkele = BxLookupDevice(event.queue(), nbx, nbx + 1);
 
       // initialize device constant memory (called once)
       rtd_kernels_.initialize(event.queue());
 
+      // unpack headers to fill bx and offset of both bx lookup collections
+      kernels::decode_headers(event.queue(), h_data_, bx_lookup_tkem, bx_lookup_tkele);
+
+      // create TkEm/TkEle device collections
+      auto tkem = TkEmDeviceCollection(event.queue(), tkem_counter_);
+      auto tkele = TkEleDeviceCollection(event.queue(), tkele_counter_);
+
       // decode raw data
-      kernels::decode_tkem(event.queue(), tkem_payload_vec_.data(), tkem);
-      kernels::decode_tkele(event.queue(), tkele_payload_vec_.data(), tkele);
+      kernels::decode_tkem(event.queue(), 
+                          p_data_, 
+                          raw_offsets_,
+                          bx_lookup_tkem, 
+                          bx_lookup_tkele, 
+                          tkem, 
+                          tkele);
 
       // store data in the event (device-side products)
-      event.emplace(tkem_collection_token_, std::move(tkem));
-      event.emplace(tkele_collection_token_, std::move(tkele));
+      event.emplace(tkem_token_, std::move(tkem));
+      event.emplace(tkele_token_, std::move(tkele));
       event.emplace(tkem_bx_lookup_token_, std::move(bx_lookup_tkem));
       event.emplace(tkele_bx_lookup_token_, std::move(bx_lookup_tkele));
 
@@ -96,16 +95,18 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
       descriptions.addWithDefaultLabel(desc);
     };
 
-    unsigned int normalize(const SDSRawDataCollection &raw_data) {
-      tkem_bx_vec_.clear();
-      tkele_bx_vec_.clear();
-      tkem_count_vec_.clear();
-      tkele_count_vec_.clear();
-      tkem_payload_vec_.clear();
-      tkele_payload_vec_.clear();
+    uint32_t normalize(const SDSRawDataCollection &raw_data) {
+      h_data_.clear();
+      p_data_.clear();
 
-      TkEmHeap tkem_heap, tkele_heap;
-      // readout data from links breadth-first (order not guaranteed)
+      // instantiate heap
+      TkEmHeap tkem_heap;
+
+      // reset counters
+      tkem_counter_ = 0;
+      tkele_counter_ = 0;
+
+      // loop over input streams
       for (auto stream_id : streams_) {
         const auto &stream = raw_data.FEDData(stream_id);
         const auto chunk_begin = reinterpret_cast<const data_t *>(stream.data());
@@ -117,107 +118,82 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
             continue;
           }  // skip empty words
 
-          bx_t          bx            = ((*ptr) >> 12) & 0xFFF;
-          size_t        nwords        = (*ptr) & 0xFFF;              // unpack chunk size (no. of 64 bit word of Native64 header)
-          const count_t negamma       = (nwords * 2) / 3;
+          // extract bx header fields
+          bx_t bx = ((*ptr) >> 12) & 0xFFF;
+          int32_t nwords = (*ptr) & 0xFFF; // number of 64-bit word inside the current tkEm + tkEle block
+          auto negamma = (nwords * 2) / 3;
 
-          auto          first_tkem    = ptr + 1;                     // move past header
-          auto          last_tkem     = ptr + numTkEmWords;          // move the pointer to the last tkEm of the 12 tkEm block
-          const count_t ntkem         = numTkEm;                     // the number of tkem words is fixed to 12 a-priori
+          // check negamma consistency
+          if (negamma < numTkEm) {
+            throw cms::Exception("CorruptData")
+                << "Invalid number of egamma candidates"
+                << " for BX " << bx
+                << ": " << negamma;
+          }
 
-          auto          first_tkele   = last_tkem + 1;               // move the pointer to the first tkEle of the remaining tkEle block
-          size_t        numTkEleWords = nwords - numTkEmWords;       // number of 64b words
-          const count_t ntkele        = (numTkEleWords * 2) / 3;     // convert number of 64b words difference in number of tkEle
+          // update global tkem and tkele counters
+          tkem_counter_ += numTkEm;
+          tkele_counter_ += negamma - numTkEm;
 
-          assert(negamma == (ntkem + ntkele));                       // closure test
-          tkem_heap.push({bx, ntkem, first_tkem, numTkEmWords});
-          tkele_heap.push({bx, ntkele, first_tkele, numTkEleWords});
+          // move past header to get the first payload word
+          auto first_tkem = ptr + 1; 
 
-          ptr += (nwords + 1);                                      // move to the next bx, the + 1 is needed to move past the header
+          // check if we are approaching stream buffer end
+          const size_t remaining = chunk_end - first_tkem; 
+          if (static_cast<size_t>(nwords) > remaining) {
+            throw cms::Exception("CorruptData")
+                << "TkEm payload exceeds the available RAW buffer"
+                << " for BX " << bx
+                << ", expected " << nwords
+                << " words, available " << remaining;
+          }
+
+          // insert heap entry
+          tkem_heap.push({bx /*bx number*/, 
+                          ptr /*pointer to bx header*/, 
+                          first_tkem /*pointer to first payload word*/, 
+                          nwords /*number of payload words*/});
+
+          // move to the next bx, the + 1 is needed to move past the header
+          ptr += (nwords + 1); 
         }
       }
 
-      // restore bx order (size of heap at max 3564 not that heavy to track)
-      // pop the first element outside the loop
-      if (tkem_heap.empty() | tkele_heap.empty())
+      if (tkem_heap.empty())
         return 0;
 
-      count_t ngoodbx_tkem = consume_heap(tkem_bx_vec_, tkem_count_vec_, tkem_payload_vec_, tkem_heap);
-      count_t ngoodbx_tkele = consume_heap(tkele_bx_vec_, tkele_count_vec_, tkele_payload_vec_, tkele_heap);
-
-      assert(ngoodbx_tkem == ngoodbx_tkele && "[L1TScPhase2TkEmRawToDigi] Total good tkem BXs and total good tkele BX do not match.");
-      return ngoodbx_tkem;
-    }
-
-    count_t consume_heap(BxVec& bx_vec, CountVec& count_vec, TkEmPayloadVec& payload_vec, TkEmHeap& pq) {
-      count_t ngoodbx = 0;
-      count_t nslices = 0;
-      
-      auto bx_data = pq.top();
-      
-      bx_vec.push_back(bx_data.bx);
-      count_vec.push_back(bx_data.bx_size);
-      auto buf_vec = flattenBuffer(bx_data);
-      payload_vec.insert(payload_vec.end(), buf_vec.begin(), buf_vec.end());
-      pq.pop();
-
-      while (!pq.empty()) {
-        const auto bx_data2 = pq.top();
-
-        if (bx_data2.bx != bx_data.bx) {
-          if (nslices == splitFactor_) {
+      uint32_t ngoodbx = 0;
+      TkEmBxData bx_data = tkem_heap.top();
+      h_data_.push_back(*(bx_data.header_ptr));                                               // store header
+      p_data_.insert(p_data_.end(), bx_data.data_ptr, bx_data.data_ptr + bx_data.data_size);  // copy payload
+      raw_offsets_.push_back(p_data_.size());
+      tkem_heap.pop();
+      unsigned int nslices = 1;
+      while (!tkem_heap.empty()) {
+        const auto &bx_data2 = tkem_heap.top();
+        if (bx_data2.bx != bx_data.bx) {  // new bx
+          if (nslices == splitFactor_)
             ngoodbx++;
-          }
           nslices = 1;
-          bx_vec.push_back(bx_data2.bx);
-          count_vec.push_back(bx_data2.bx_size);
-        } else {
-          count_vec.back() += bx_data2.bx_size;
+          h_data_.push_back(*(bx_data2.header_ptr));           // store header
+          raw_offsets_.push_back(p_data_.size());
+        } else {                                               // same bx, skip header
+          h_data_.back() += (*(bx_data2.header_ptr)) & 0xFFF;  // sum size in header
           nslices++;
         }
-        
         bx_data = bx_data2;
-
-        buf_vec = flattenBuffer(bx_data);
-        payload_vec.insert(payload_vec.end(), buf_vec.begin(), buf_vec.end());
-        pq.pop();
+        p_data_.insert(p_data_.end(), bx_data.data_ptr, bx_data.data_ptr + bx_data.data_size);  // copy payload
+        tkem_heap.pop();
       }
 
       if (nslices == splitFactor_)
         ngoodbx++;
 
+      // for raw_offsets_ the prefix scan has already came for free since we were saving 
+      // the increasing size of p_data_ vector
+      raw_offsets_.push_back(p_data_.size());
+
       return ngoodbx;
-    }
-
-    TkEmPayloadVec flattenBuffer(TkEmBxData& data)
-    {
-        TkEmPayloadVec output;
-        output.reserve(data.bx_size);
-
-        for (std::size_t i = 0; i + 2 < data.data_size; i += 3) {
-          const uint64_t w0 = data.data_ptr[i];
-          const uint64_t w1 = data.data_ptr[i + 1];
-          const uint64_t w2 = data.data_ptr[i + 2];
-
-          // Logical element 0:
-          // [95:64] = lower 32 bits of w1
-          // [63:0]  = w0
-          const uint128_t x0 =
-              static_cast<uint128_t>(w0) |
-              (static_cast<uint128_t>(w1 & 0xffffffffULL) << 64);
-
-          // Logical element 1:
-          // [95:64] = upper 32 bits of w1
-          // [63:0]  = w2
-          const uint128_t x1 =
-              static_cast<uint128_t>(w2) |
-              (static_cast<uint128_t>(w1 >> 32) << 64);
-
-          output.push_back(x0);
-          output.push_back(x1);
-        }
-
-        return output;
     }
 
   private:
@@ -225,10 +201,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
     const edm::EDGetTokenT<SDSRawDataCollection> raw_data_token_;
 
     // produce device-side products
-    const device::EDPutToken<TkEmDeviceCollection> tkem_collection_token_;
-    const device::EDPutToken<TkEleDeviceCollection> tkele_collection_token_;
-    const edm::EDPutTokenT<BxLookupHost> tkem_bx_lookup_token_, tkele_bx_lookup_token_;
-
+    const device::EDPutToken<TkEmDeviceCollection> tkem_token_;
+    const device::EDPutToken<TkEleDeviceCollection> tkele_token_;
+    const device::EDPutToken<BxLookupDevice> tkem_bx_lookup_token_, tkele_bx_lookup_token_;
     // produce host-side products
     const edm::EDPutTokenT<CounterHost> nbx_token_;
 
@@ -237,9 +212,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc {
     const unsigned int splitFactor_;  // number of streams per BX
 
     // temporary storage
-    BxVec tkem_bx_vec_, tkele_bx_vec_;
-    CountVec tkem_count_vec_, tkele_count_vec_;
-    TkEmPayloadVec tkem_payload_vec_, tkele_payload_vec_;
+    std::vector<data_t> h_data_;
+    std::vector<data_t> p_data_;
+    std::vector<uint32_t> raw_offsets_; // number of raw data_t words between consecutive BXs
+    uint32_t tkem_counter_;
+    uint32_t tkele_counter_;
 
     // kernel
     kernels::L1TScPhase2TkEmRawToDigiKernels rtd_kernels_;

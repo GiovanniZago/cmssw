@@ -18,221 +18,177 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc::kernels {
     });
   }
 
-  // Convert raw data to TkEmDeviceCollection
-  // Takes 128b words and decodes them into the corresponding floating-point-based device collection
   class TkEmRawToDigiKernel {
   public:
-    ALPAKA_FN_ACC void operator()(Acc1D const& acc, uint128_t* payload_vec, TkEmDeviceCollection::View tkem) const {
-      for (int32_t idx : cms::alpakatools::uniform_elements(acc, tkem.metadata().size())) {
-        uint128_t data = payload_vec[idx];
+    ALPAKA_FN_ACC void operator()(Acc1D const& acc,
+                                BxLookupDevice::ConstView lookup_tkem,
+                                BxLookupDevice::ConstView lookup_tkele,
+                                TkEmDeviceCollection::View tkem,
+                                TkEleDeviceCollection::View tkele,
+                                const data_t *p_data,
+                                const uint32_t *raw_offsets) const {
+      // get number of bxs
+      auto nbx = lookup_tkem.offset().metadata().size() - 1;
+      
+      // loop over bxs
+      for (int32_t idx : cms::alpakatools::uniform_elements(acc, nbx)) {
+        // get output offsets in units of candidates
+        auto const tkem_offset = lookup_tkem.offset()[idx].offset();
+        auto const tkele_offset = lookup_tkele.offset()[idx].offset();
 
-        // hardware values
-        auto hwPt = decodeBits<uint16_t, 1, 16>(data);
-        auto hwEta = decodeBitsSigned<int16_t, 30, 14>(data);
-        auto hwPhi = decodeBitsSigned<int16_t, 17, 13>(data);
-        auto hwIso = decodeBits<uint16_t, 48, 11>(data);
-        auto quality = decodeBits<uint8_t, 44, 4>(data);
+        // advance pointer in p_data by the corresponding raw_offset, expressed in number of 64-bit words we have to skip
+        data_t const *p_bx = p_data + raw_offsets[idx];
 
-        // convert to real values
-        tkem.pt()[idx] = hwPt * 0.03125f;
-        tkem.eta()[idx] = hwEta * kPi4096<Acc1D>.get();
-        tkem.phi()[idx] = hwPhi * kPi4096<Acc1D>.get();
-        tkem.isolation()[idx] = hwIso * 0.25f;
+        // get number of tkem and tkele for the current bx
+        auto const ntkem = lookup_tkem.offset()[idx + 1].offset() - tkem_offset;
+        auto const ntkele = lookup_tkele.offset()[idx + 1].offset() - tkele_offset;
+        auto const negamma = ntkem + ntkele;
 
-        // assign quality
-        tkem.quality()[idx] = quality;
+        // loop over current memory chunk
+        for (uint32_t i = 0; i < negamma; ++i) {
+          auto const base = 3 * (i / 2);
+          auto const odd = i & 1u;
+
+          uint64_t const datalow = p_bx[base + 2 * odd];
+          uint32_t const datahigh = static_cast<uint32_t>(p_bx[base + 1] >> (32 * odd));
+
+          // get flattened 128 bit buffer for the current egamma candidate
+          uint128_t const buf = static_cast<uint128_t>(datalow) | (static_cast<uint128_t>(datahigh) << 64);
+
+          // decoding common fields
+          auto const hwPt = decodeBits<uint16_t, 1, 16>(buf);
+          auto const hwEta = decodeBitsSigned<int16_t, 30, 14>(buf);
+          auto const hwPhi = decodeBitsSigned<int16_t, 17, 13>(buf);
+          auto const hwIso = decodeBits<uint16_t, 48, 11>(buf);
+          auto const quality = decodeBits<uint8_t, 44, 4>(buf);
+
+          if (i < ntkem) {
+            auto const outIdx = tkem_offset + i;
+
+            // convert to real values and assign
+            tkem.pt()[outIdx] = hwPt * 0.03125f;
+            tkem.eta()[outIdx] = hwEta * kPi4096<Acc1D>.get();
+            tkem.phi()[outIdx] = hwPhi * kPi4096<Acc1D>.get();
+            tkem.isolation()[outIdx] = hwIso * 0.25f;
+            tkem.quality()[outIdx] = quality;
+          } else {
+            auto const outIdx = tkele_offset + i - ntkem;
+            
+            // tkele Z0 decoding
+            auto const hwZ0 = decodeBitsSigned<int16_t, 60, 10>(buf);
+
+            // convert to real values and assign
+            tkele.pt()[outIdx] = hwPt * 0.03125f;
+            tkele.eta()[outIdx] = hwEta * kPi4096<Acc1D>.get();
+            tkele.phi()[outIdx] = hwPhi * kPi4096<Acc1D>.get();
+            tkele.isolation()[outIdx] = hwIso * 0.25f;
+            tkele.z0()[outIdx] = hwZ0 * 0.05f;
+            tkele.charge()[outIdx] = testBit<59>(buf);
+          }
+        }
       }
-    }
+    } 
   };
 
-  // Convert raw data to TkEleDeviceCollection
-  // Takes 128b words and decodes them into the corresponding floating-point-based device collection
-  class TkEleRawToDigiKernel {
-  public:
-    ALPAKA_FN_ACC void operator()(Acc1D const& acc, uint128_t* payload_vec, TkEleDeviceCollection::View tkele) const {
-      for (int32_t idx : cms::alpakatools::uniform_elements(acc, tkele.metadata().size())) {
-        uint128_t data = payload_vec[idx];
+  void decode_tkem(Queue& queue, 
+                  std::span<const data_t> p_data, 
+                  std::span<const uint32_t> raw_offsets, 
+                  BxLookupDevice& bx_lookup_tkem, 
+                  BxLookupDevice& bx_lookup_tkele, 
+                  TkEmDeviceCollection& tkem, 
+                  TkEleDeviceCollection& tkele) {
+    // copy payload data to device
+    auto p_data_device = alpaka::allocAsyncBuf<data_t, Idx>(queue, static_cast<Idx>(p_data.size()));
+    alpaka::memcpy(queue, p_data_device, createView(cms::alpakatools::host(), p_data, p_data.size()));
 
-        // hardware values
-        auto hwPt = decodeBits<uint16_t, 1, 16>(data);
-        auto hwEta = decodeBitsSigned<int16_t, 30, 14>(data);
-        auto hwPhi = decodeBitsSigned<int16_t, 17, 13>(data);
-        auto hwIso = decodeBits<uint16_t, 48, 11>(data);
-        auto hwZ0 = decodeBitsSigned<int16_t, 60, 10>(data);
-        auto quality = decodeBits<uint8_t, 44, 4>(data);
-
-        // convert to real values
-        tkele.pt()[idx] = hwPt * 0.03125f;
-        tkele.eta()[idx] = hwEta * kPi4096<Acc1D>.get();
-        tkele.phi()[idx] = hwPhi * kPi4096<Acc1D>.get();
-        tkele.isolation()[idx] = hwIso * 0.25f;
-        tkele.z0()[idx] = hwZ0 * 0.05f;
-
-        // assign quality
-        tkele.quality()[idx] = quality;
-
-        // charge
-        tkele.charge()[idx] = testBit<59>(data);
-      }
-    }
-  };
-
-  void decode_tkem(Queue& queue, uint128_t* payload_vec, TkEmDeviceCollection& tkem) {
-    // move host residing data to device memory space
-    auto extent = Vec1D{tkem.const_view().metadata().size()};
-    auto payload_vec_device = alpaka::allocAsyncBuf<uint128_t, Idx>(queue, extent);
-    alpaka::memcpy(queue, payload_vec_device, createView(cms::alpakatools::host(), payload_vec, extent));
+    // copy raw offsets to device
+    auto raw_offsets_device = alpaka::allocAsyncBuf<uint32_t, Idx>(queue, static_cast<Idx>(raw_offsets.size()));
+    alpaka::memcpy(queue, raw_offsets_device, createView(cms::alpakatools::host(), raw_offsets, raw_offsets.size()));
 
     // grid dims can be tuned for performance
-    uint32_t threads_per_block = 1024;
+    uint32_t threads_per_block = 64;
     uint32_t blocks_per_grid = cms::alpakatools::divide_up_by(tkem.const_view().metadata().size(), threads_per_block);
     auto grid = cms::alpakatools::make_workdiv<Acc1D>(blocks_per_grid, threads_per_block);
 
     // decode tkem features
-    alpaka::exec<Acc1D>(queue, grid, TkEmRawToDigiKernel{}, payload_vec_device.data(), tkem.view());
+    alpaka::exec<Acc1D>(queue, 
+                        grid, 
+                        TkEmRawToDigiKernel{}, 
+                        bx_lookup_tkem.const_view(), 
+                        bx_lookup_tkele.const_view(), 
+                        tkem.view(),
+                        tkele.view(),
+                        p_data_device.data(),
+                        raw_offsets_device.data());
   }
 
-  void decode_tkele(Queue& queue, uint128_t* payload_vec, TkEleDeviceCollection& tkele) {
+  void decode_headers(Queue& queue, 
+                      std::span<const data_t> h_data, 
+                      BxLookupDevice& bx_lookup_tkem, 
+                      BxLookupDevice& bx_lookup_tkele) {
     // move host residing data to device memory space
-    auto extent = Vec1D{tkele.const_view().metadata().size()};
-    auto payload_vec_device = alpaka::allocAsyncBuf<uint128_t, Idx>(queue, extent);
-    alpaka::memcpy(queue, payload_vec_device, createView(cms::alpakatools::host(), payload_vec, extent));
+    auto h_data_device = alpaka::allocAsyncBuf<data_t, Idx>(queue, static_cast<Idx>(h_data.size()));
+    alpaka::memcpy(queue, h_data_device, createView(cms::alpakatools::host(), h_data, h_data.size()));
 
     // grid dims can be tuned for performance
     uint32_t threads_per_block = 1024;
-    uint32_t blocks_per_grid = cms::alpakatools::divide_up_by(tkele.const_view().metadata().size(), threads_per_block);
+    uint32_t const extent = bx_lookup_tkem.view().offset().metadata().size();
+    uint32_t blocks_per_grid =
+        cms::alpakatools::divide_up_by(extent, threads_per_block);
     auto grid = cms::alpakatools::make_workdiv<Acc1D>(blocks_per_grid, threads_per_block);
 
-    // decode tkele features
-    alpaka::exec<Acc1D>(queue, grid, TkEleRawToDigiKernel{}, payload_vec_device.data(), tkele.view());
-  }
+    // accumulate buffer with events sizes
+    alpaka::exec<Acc1D>(
+        queue,
+        grid,
+        [] ALPAKA_FN_ACC(Acc1D const& acc, data_t* data, BxLookupSoA::View lookup_tkem, BxLookupSoA::View lookup_tkele) {
+          if (cms::alpakatools::once_per_grid(acc)) {
+            lookup_tkem.offset()[0].offset() = 0;
+            lookup_tkele.offset()[0].offset() = 0;
+          }
 
-  // V2 unpacker kernels ----------------------------------------------------------
+          auto const nbx = lookup_tkem.offset().metadata().size() - 1;
+          for (int32_t idx : cms::alpakatools::uniform_elements(acc, nbx)) {
+            auto nwords = decodeBits<uint32_t, 0, 12>(data[idx]);
+            auto negamma = (nwords * 2) / 3; // each tkEm, tkEle consists in 1.5x 64-bit word
+            auto ntkele = negamma - numTkEm; // number of tkEm is always fixed to 12
 
-  namespace {
-    // Reconstruct the 96-bit object payload, zero-extended to 128 bits, directly from the
-    // packed 64-bit words (2 objects per 3 words). Bit-identical to the V1 flattenBuffer output.
-    ALPAKA_FN_ACC inline uint128_t reconstruct_object(const data_t* w, uint32_t i) {
-      const uint32_t k = 3 * (i >> 1);
-      const data_t w0 = w[k];
-      const data_t w1 = w[k + 1];
-      const data_t w2 = w[k + 2];
-      return ((i & 1) == 0) ? static_cast<uint128_t>(w0) | (static_cast<uint128_t>(w1 & 0xffffffffULL) << 64)
-                            : static_cast<uint128_t>(w2) | (static_cast<uint128_t>(w1 >> 32) << 64);
-    }
+            // fill tkEm bxLookup
+            lookup_tkem.bx()[idx].bx() = decodeBits<uint32_t, 12, 12>(data[idx]);
+            lookup_tkem.offset()[idx + 1].offset() = numTkEm;
+            
+            // fill tkEle bxLookup
+            lookup_tkele.bx()[idx].bx() = decodeBits<uint32_t, 12, 12>(data[idx]);
+            lookup_tkele.offset()[idx + 1].offset() = ntkele;
+          }
+        },
+        h_data_device.data(),
+        bx_lookup_tkem.view(), 
+        bx_lookup_tkele.view());
 
-    ALPAKA_FN_ACC inline void store_tkem(TkEmDeviceCollection::View tkem, int32_t idx, uint128_t data) {
-      tkem.pt()[idx] = decodeBits<uint16_t, 1, 16>(data) * 0.03125f;
-      tkem.eta()[idx] = decodeBitsSigned<int16_t, 30, 14>(data) * kPi4096<Acc1D>.get();
-      tkem.phi()[idx] = decodeBitsSigned<int16_t, 17, 13>(data) * kPi4096<Acc1D>.get();
-      tkem.isolation()[idx] = decodeBits<uint16_t, 48, 11>(data) * 0.25f;
-      tkem.quality()[idx] = decodeBits<uint8_t, 44, 4>(data);
-    }
-
-    ALPAKA_FN_ACC inline void store_tkele(TkEleDeviceCollection::View tkele, int32_t idx, uint128_t data) {
-      tkele.pt()[idx] = decodeBits<uint16_t, 1, 16>(data) * 0.03125f;
-      tkele.eta()[idx] = decodeBitsSigned<int16_t, 30, 14>(data) * kPi4096<Acc1D>.get();
-      tkele.phi()[idx] = decodeBitsSigned<int16_t, 17, 13>(data) * kPi4096<Acc1D>.get();
-      tkele.isolation()[idx] = decodeBits<uint16_t, 48, 11>(data) * 0.25f;
-      tkele.z0()[idx] = decodeBitsSigned<int16_t, 60, 10>(data) * 0.05f;
-      tkele.quality()[idx] = decodeBits<uint8_t, 44, 4>(data);
-      tkele.charge()[idx] = testBit<59>(data);
-    }
-  }  // namespace
-
-  // Fill the bx columns and the leading offset cell of the bx lookup tables
-  class FillLookupsKernel {
-  public:
-    ALPAKA_FN_ACC void operator()(Acc1D const& acc,
-                                  const uint32_t* bx_arr,
-                                  uint32_t nbx,
-                                  BxLookupDevice::View tkem_lookup,
-                                  BxLookupDevice::View tkele_lookup) const {
-      if (alpaka::getIdx<alpaka::Grid, alpaka::Threads>(acc)[0u] == 0u) {
-        tkem_lookup.offset().offset()[0] = 0;
-        tkele_lookup.offset().offset()[0] = 0;
-      }
-      for (int32_t idx : cms::alpakatools::uniform_elements(acc, static_cast<int32_t>(nbx))) {
-        const auto bx = static_cast<uint16_t>(bx_arr[idx]);
-        tkem_lookup.bx().bx()[idx] = bx;
-        tkele_lookup.bx().bx()[idx] = bx;
-      }
-    }
-  };
-
-  // Decode all payload slices of both classes (one thread per slice)
-  class DecodeSlicesKernelV2 {
-  public:
-    ALPAKA_FN_ACC void operator()(Acc1D const& acc,
-                                  const data_t* words,
-                                  const RawSlice* slices_tkem,
-                                  uint32_t nslices_tkem,
-                                  TkEmDeviceCollection::View tkem,
-                                  const RawSlice* slices_tkele,
-                                  uint32_t nslices_tkele,
-                                  TkEleDeviceCollection::View tkele,
-                                  BxLookupDevice::ConstView tkem_lookup,
-                                  BxLookupDevice::ConstView tkele_lookup) const {
-      for (int32_t idx : cms::alpakatools::uniform_elements(acc, static_cast<int32_t>(nslices_tkem))) {
-        const RawSlice slice = slices_tkem[idx];
-        const uint32_t base = tkem_lookup.offset().offset()[slice.bx_row] + slice.within_bx_offset;
-        const data_t* w = words + slice.word_offset;
-        for (uint32_t i = 0; i < slice.count; ++i) {
-          store_tkem(tkem, base + i, reconstruct_object(w, i));
-        }
-      }
-      for (int32_t idx : cms::alpakatools::uniform_elements(acc, static_cast<int32_t>(nslices_tkele))) {
-        const RawSlice slice = slices_tkele[idx];
-        const uint32_t base = tkele_lookup.offset().offset()[slice.bx_row] + slice.within_bx_offset;
-        const data_t* w = words + slice.word_offset;
-        for (uint32_t i = 0; i < slice.count; ++i) {
-          store_tkele(tkele, base + i, reconstruct_object(w, i));
-        }
-      }
-    }
-  };
-
-  void prefix_scan_u32(Queue& queue, uint32_t* input, uint32_t* output, uint32_t size) {
-    cms::alpakatools::iterativePrefixScan<Acc1D>(queue, input, output, size);
-  }
-
-  void fill_lookups(Queue& queue,
-                    const uint32_t* bx_arr,
-                    uint32_t nbx,
-                    BxLookupDevice& tkem_lookup,
-                    BxLookupDevice& tkele_lookup) {
-    const uint32_t threads_per_block = 512;
-    const uint32_t blocks_per_grid = cms::alpakatools::divide_up_by(nbx, threads_per_block);
-    const auto grid = cms::alpakatools::make_workdiv<Acc1D>(blocks_per_grid, threads_per_block);
-    alpaka::exec<Acc1D>(queue, grid, FillLookupsKernel{}, bx_arr, nbx, tkem_lookup.view(), tkele_lookup.view());
-  }
-
-  void decode_v2(Queue& queue,
-                 const data_t* words,
-                 const RawSlice* slices_tkem,
-                 uint32_t nslices_tkem,
-                 TkEmDeviceCollection& tkem,
-                 const RawSlice* slices_tkele,
-                 uint32_t nslices_tkele,
-                 TkEleDeviceCollection& tkele,
-                 const BxLookupDevice& tkem_lookup,
-                 const BxLookupDevice& tkele_lookup) {
-    // one thread per payload slice; slices are short (12 objects for tkEm), so per-thread loops stay cheap
-    const uint32_t nslices = nslices_tkem + nslices_tkele;
-    const uint32_t threads_per_block = 512;
-    const uint32_t blocks_per_grid = cms::alpakatools::divide_up_by(nslices, threads_per_block);
-    const auto grid = cms::alpakatools::make_workdiv<Acc1D>(blocks_per_grid, threads_per_block);
+    // tkem prefix sum to build association map used for span extraction and batching
+    auto pc = alpaka::allocAsyncBuf<int32_t, Idx>(queue, Vec1D{1});
+    alpaka::memset(queue, pc, 0x00);
     alpaka::exec<Acc1D>(queue,
                         grid,
-                        DecodeSlicesKernelV2{},
-                        words,
-                        slices_tkem,
-                        nslices_tkem,
-                        tkem.view(),
-                        slices_tkele,
-                        nslices_tkele,
-                        tkele.view(),
-                        tkem_lookup.const_view(),
-                        tkele_lookup.const_view());
+                        cms::alpakatools::multiBlockPrefixScan<uint32_t>{},
+                        bx_lookup_tkem.view().offset().offset().data(),
+                        bx_lookup_tkem.view().offset().offset().data(),
+                        bx_lookup_tkem.view().offset().metadata().size(),
+                        blocks_per_grid,
+                        pc.data(),
+                        alpaka::getPreferredWarpSize(alpaka::getDev(queue)));
+
+    // tkem prefix sum to build association map used for span extraction and batching
+    alpaka::memset(queue, pc, 0x00);
+    alpaka::exec<Acc1D>(queue,
+                        grid,
+                        cms::alpakatools::multiBlockPrefixScan<uint32_t>{},
+                        bx_lookup_tkele.view().offset().offset().data(),
+                        bx_lookup_tkele.view().offset().offset().data(),
+                        bx_lookup_tkele.view().offset().metadata().size(),
+                        blocks_per_grid,
+                        pc.data(),
+                        alpaka::getPreferredWarpSize(alpaka::getDev(queue)));
   }
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::l1sc::kernels
